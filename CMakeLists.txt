@@ -76,6 +76,17 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 # for dev — stderr logs). Configure with -DPSR_NO_CONSOLE=ON for the release exe.
 option(PSR_NO_CONSOLE "Build a windowed release with no console window" OFF)
 
+# The game as a child process of a host program (src/main/pv_spoke.h): no window,
+# launcher, network code or files of its own. Windows only.
+option(PV_SPOKE "Build the game to be run by a host program" OFF)
+if (PV_SPOKE)
+    if (NOT WIN32)
+        message(FATAL_ERROR "PV_SPOKE needs Windows")
+    endif()
+    set(PSR_NO_CONSOLE ON)
+    set(RECOMP_NO_DIAGNOSTIC_FILES ON CACHE BOOL "" FORCE)
+endif()
+
 # ---- ROM hash check ---------------------------------------------------------
 set(EXPECTED_BASEROM_MD5 "ed1378bc12115f71209a77844965ba50")
 if(EXISTS "${CMAKE_SOURCE_DIR}/baserom.z64")
@@ -173,26 +184,35 @@ if (ANDROID)
 else()
     add_executable(PokemonStadiumRecomp)
 endif()
+if (PV_SPOKE)
+    target_sources(PokemonStadiumRecomp PRIVATE
+        src/main/pv_spoke.cpp
+        src/main/pv_spoke_stubs.cpp
+        src/main/pv_spoke_utf8.manifest)
+    target_compile_definitions(PokemonStadiumRecomp PRIVATE PV_SPOKE SDL_MAIN_HANDLED)
+else()
+    target_sources(PokemonStadiumRecomp PRIVATE
+        src/main/ares_worker.cpp
+        src/main/aspmain_replay.cpp
+        src/main/aspmain_refint.cpp
+        src/main/save_backup.cpp
+        src/main/gen1recomp_bridge.cpp
+        src/main/netplay_probe.cpp
+        src/main/netplay.cpp
+        src/main/update_check.cpp
+        src/main/widescreen.cpp
+        src/main/battle_panel.cpp
+        src/main/language.cpp
+        src/main/input_bindings.cpp
+        src/main/audio_host_probe.cpp)
+endif()
 target_sources(PokemonStadiumRecomp PRIVATE
     src/main/main.cpp
     src/main/rt64_render_context.cpp
-    src/main/ares_worker.cpp
     src/main/register_overlays.cpp
     src/main/rsp_aspmain_hook.cpp
-    src/main/aspmain_replay.cpp
-    src/main/aspmain_refint.cpp
     src/main/transfer_pak.cpp
-    src/main/save_backup.cpp
-    src/main/gen1recomp_bridge.cpp
-    src/main/netplay_probe.cpp
-    src/main/netplay.cpp
-    src/main/update_check.cpp
-    src/main/widescreen.cpp
-    src/main/battle_panel.cpp
-    src/main/language.cpp
     src/main/gb_audio.cpp
-    src/main/input_bindings.cpp
-    src/main/audio_host_probe.cpp
     extras.c
     # Generated lookup table (provides get_entrypoint_address etc).
     generated/lookup.cpp
@@ -209,7 +229,7 @@ target_sources(PokemonStadiumRecomp PRIVATE
 # The crash reporter and TCP debug server use Win32 APIs throughout.
 if (ANDROID)
     target_sources(PokemonStadiumRecomp PRIVATE src/main/android_diag_stubs.cpp)
-else()
+elseif (NOT PV_SPOKE)
     target_sources(PokemonStadiumRecomp PRIVATE src/main/post_mortem.cpp src/main/debug_server.cpp)
 endif()
 
@@ -219,7 +239,7 @@ endif()
 # has no launcher window yet, so it gets the settings getters on their own.
 if (ANDROID)
     target_sources(PokemonStadiumRecomp PRIVATE src/main/android_launcher_stub.cpp)
-else()
+elseif (NOT PV_SPOKE)
     target_sources(PokemonStadiumRecomp PRIVATE src/main/recompui_launcher.cpp)
 endif()
 
@@ -267,7 +287,7 @@ if (MSVC)
     # recompiled code and irrelevant to the guest trace_recent ring. In a
     # PSR_TRACE_HOOKS build we diagnose from the guest ring, so skip /Z7 here —
     # it roughly halves per-object memory and avoids clang-cl thrashing/OOM.
-    if (NOT PSR_TRACE_HOOKS)
+    if (NOT PSR_TRACE_HOOKS AND NOT PV_SPOKE)
         target_compile_options(RecompiledFuncs   PRIVATE /Z7)
     endif()
     # /PDBALTPATH: the exe names its PDB without the builder's folder path.
@@ -308,7 +328,11 @@ if (WIN32)
     # the entry point (SDL.h does not redirect it to SDL_main). opengl32 backs the
     # launcher's GL window (imgui_impl_opengl3 + launcher_gl.c). comdlg32/ole32
     # also back tinyfiledialogs' native file pickers.
-    target_link_libraries(PokemonStadiumRecomp PRIVATE SDL2 opengl32 Winmm.lib dbghelp.lib comdlg32.lib ole32.lib avrt.lib ws2_32.lib winhttp.lib bcrypt.lib miniz)
+    if (PV_SPOKE)
+        target_link_libraries(PokemonStadiumRecomp PRIVATE SDL2 Winmm.lib dbghelp.lib ole32.lib)
+    else()
+        target_link_libraries(PokemonStadiumRecomp PRIVATE SDL2 opengl32 Winmm.lib dbghelp.lib comdlg32.lib ole32.lib avrt.lib ws2_32.lib winhttp.lib bcrypt.lib miniz)
+    endif()
 endif()
 
 if (ANDROID)
@@ -321,15 +345,17 @@ target_link_libraries(PokemonStadiumRecomp PRIVATE
     librecomp
     ultramodern
     rt64
-    ares_bridge
 )
+if (NOT PV_SPOKE)
+    target_link_libraries(PokemonStadiumRecomp PRIVATE ares_bridge)
+endif()
 
 # Force-include all of ares_bridge.lib so the static initializer that
 # installs the RSP per-instruction hook (HookInstaller in
 # ares_rsp_ring.cpp) is not dropped by /OPT:REF. Without this, lld-link
 # strips the unreferenced global and the hook never fires, leaving
 # ares_rsp_trace_count stuck at 0 even while Ares runs.
-if (MSVC)
+if (MSVC AND NOT PV_SPOKE)
     target_link_options(PokemonStadiumRecomp PRIVATE
         "/WHOLEARCHIVE:$<TARGET_FILE:ares_bridge>"
     )
@@ -368,7 +394,7 @@ target_include_directories(PokemonStadiumRecomp PRIVATE
 # SDL2 backend. rt64 ships but does NOT compile the OpenGL3 backend (it renders
 # via Vulkan/D3D12), and recomp-ui's pre-boot window is OpenGL — so we compile
 # that one backend here, against rt64's (1.90.x) ImGui, matching its core.
-if (NOT ANDROID)
+if (NOT ANDROID AND NOT PV_SPOKE)
     set(RECOMP_UI_HOST_IMGUI ON)
     set(RECOMP_UI_HOST_IMGUI_INCLUDE
         ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib/imgui
@@ -403,7 +429,7 @@ set_source_files_properties(src/main/netplay.cpp src/main/update_check.cpp PROPE
 # terms; its LICENSE.MD ships alongside.
 set(GEN1RECOMP_SRC_DIR "${CMAKE_SOURCE_DIR}/third_party/gen1recomp")
 set(GEN1RECOMP_LUAJIT "${CMAKE_SOURCE_DIR}/third_party/luajit/src/luajit${CMAKE_EXECUTABLE_SUFFIX}")
-if(NOT ANDROID AND EXISTS "${GEN1RECOMP_SRC_DIR}/src" AND EXISTS "${GEN1RECOMP_LUAJIT}")
+if(NOT ANDROID AND NOT PV_SPOKE AND EXISTS "${GEN1RECOMP_SRC_DIR}/src" AND EXISTS "${GEN1RECOMP_LUAJIT}")
     set(GEN1RECOMP_OUT "$<TARGET_FILE_DIR:PokemonStadiumRecomp>/gen1recomp")
     add_custom_command(TARGET PokemonStadiumRecomp POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -416,13 +442,15 @@ if(NOT ANDROID AND EXISTS "${GEN1RECOMP_SRC_DIR}/src" AND EXISTS "${GEN1RECOMP_L
             "${CMAKE_SOURCE_DIR}/tools/gen1recomp/merge.lua"
             "${GEN1RECOMP_OUT}"
     )
-else()
+elseif (NOT PV_SPOKE)
     message(STATUS "Gen1Recomp save support not bundled: run tools/setup_libs.ps1")
 endif()
 
 # ---- UI assets (fonts, etc.) next to the executable ------------------------
+if (NOT PV_SPOKE)
 add_custom_command(TARGET PokemonStadiumRecomp POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/assets"
         "$<TARGET_FILE_DIR:PokemonStadiumRecomp>/assets"
 )
+endif()

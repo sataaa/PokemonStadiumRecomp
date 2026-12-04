@@ -1,0 +1,301 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8506510..9d98068 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -490,6 +490,7 @@ set (SOURCES
+ 
+     "${PROJECT_SOURCE_DIR}/src/shared/rt64_hlsl_json.cpp"
+ 
++    "${PROJECT_SOURCE_DIR}/src/render/rt64_offscreen_swap_chain.cpp"
+     "${PROJECT_SOURCE_DIR}/src/rhi/rt64_render_hooks.cpp"
+     "${PROJECT_SOURCE_DIR}/src/vulkan/rt64_vulkan.cpp"
+ 
+diff --git a/src/d3d12/rt64_d3d12.cpp b/src/d3d12/rt64_d3d12.cpp
+index 316345d..79d72ea 100644
+--- a/src/d3d12/rt64_d3d12.cpp
++++ b/src/d3d12/rt64_d3d12.cpp
+@@ -1868,7 +1868,10 @@ namespace RT64 {
+ 
+         const D3D12_TEXTURE_COPY_LOCATION copyDstLocation = toD3D12(dstLocation);
+         const D3D12_TEXTURE_COPY_LOCATION copySrcLocation = toD3D12(srcLocation);
+-        setSamplePositions(dstLocation.texture);
++        if (dstLocation.texture != nullptr) { // A copy to a buffer has none.
++            setSamplePositions(dstLocation.texture);
++        }
++
+         d3d->CopyTextureRegion(&copyDstLocation, dstX, dstY, dstZ, &copySrcLocation, (srcBox != nullptr) ? &copyBox : nullptr);
+         resetSamplePositions();
+     }
+diff --git a/src/hle/rt64_application.cpp b/src/hle/rt64_application.cpp
+index 4981628..06d99aa 100644
+--- a/src/hle/rt64_application.cpp
++++ b/src/hle/rt64_application.cpp
+@@ -292,7 +292,15 @@ namespace RT64 {
+ #else
+         const RenderFormat swapChainFormat = RenderFormat::B8G8R8A8_UNORM;
+ #endif
+-        swapChain = presentGraphicsWorker->commandQueue->createSwapChain(appWindow->windowHandle, bufferCount, swapChainFormat);
++        OffscreenSwapChain *offscreenSwapChain = nullptr;
++        if (GetOffscreenOutput().callback != nullptr) {
++            auto offscreen = std::make_unique<OffscreenSwapChain>(device.get(), appWindow->windowHandle, swapChainFormat, GetOffscreenOutput());
++            offscreenSwapChain = offscreen.get();
++            swapChain = std::move(offscreen);
++        }
++        else {
++            swapChain = presentGraphicsWorker->commandQueue->createSwapChain(appWindow->windowHandle, bufferCount, swapChainFormat);
++        }
+ 
+         // Before configuring multisampling, make sure the device actually supports it for the formats we'll use. If it doesn't, turn off antialiasing in the configuration.
+         const RenderSampleCounts colorSampleCounts = device->getSampleCountsSupported(RenderTarget::colorBufferFormat(usesHDR));
+@@ -378,6 +386,7 @@ namespace RT64 {
+         presentExt.appWindow = appWindow.get();
+         presentExt.device = device.get();
+         presentExt.swapChain = swapChain.get();
++        presentExt.offscreenSwapChain = offscreenSwapChain;
+         presentExt.presentGraphicsWorker = presentGraphicsWorker.get();
+         presentExt.workloadQueue = workloadQueue.get();
+         presentExt.sharedResources = sharedQueueResources.get();
+diff --git a/src/hle/rt64_present.h b/src/hle/rt64_present.h
+index e1889e5..44c55e2 100644
+--- a/src/hle/rt64_present.h
++++ b/src/hle/rt64_present.h
+@@ -4,6 +4,8 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++
+ #include "gui/rt64_debugger_inspector.h"
+ 
+ #include "rt64_framebuffer_manager.h"
+@@ -23,5 +25,6 @@ namespace RT64 {
+         bool paused = false;
+         uint64_t presentId = 0;
+         uint64_t workloadId = 0;
++        std::chrono::steady_clock::time_point screenTime;
+     };
+ };
+\ No newline at end of file
+diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
+index fb0dfa3..0ee6a39 100644
+--- a/src/hle/rt64_present_queue.cpp
++++ b/src/hle/rt64_present_queue.cpp
+@@ -346,6 +346,11 @@ namespace RT64 {
+                 RenderTexture *swapChainTexture = ext.swapChain->getTexture(swapChainIndex);
+                 RenderFramebuffer *swapChainFramebuffer = swapChainFramebuffers[swapChainIndex].get();
+                 RenderCommandList *commandList = ext.presentGraphicsWorker->commandList.get();
++                if (ext.offscreenSwapChain != nullptr) {
++                    ext.offscreenSwapChain->frame.screenTime = present.screenTime;
++                    ext.offscreenSwapChain->frame.drawTime = std::chrono::steady_clock::now();
++                }
++
+                 commandList->begin();
+                 commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::COLOR_WRITE));
+                 
+@@ -390,7 +395,14 @@ namespace RT64 {
+                     drawHook(commandList, swapChainFramebuffer);
+                 }
+ 
+-                {
++                if (ext.offscreenSwapChain != nullptr) {
++                    // No display takes part, so there is nothing to synchronize with but the copy itself.
++                    ext.offscreenSwapChain->copyToMemory(commandList);
++                    commandList->end();
++                    ext.presentGraphicsWorker->execute();
++                    ext.presentGraphicsWorker->wait();
++                }
++                else {
+                     const std::scoped_lock lock(inspectorMutex);
+                     if (inspector != nullptr) {
+                         inspector->draw(commandList);
+@@ -564,6 +576,7 @@ namespace RT64 {
+                 }
+ 
+                 if (skipPresent) {
++                    offscreenSkippedFrames++;
+                     skipInterpolation();
+                     notifyPresentId(present);
+                 }
+@@ -585,6 +598,10 @@ namespace RT64 {
+             }
+         }
+ 
++        if (ext.offscreenSwapChain != nullptr) {
++            return;
++        }
++
+         // Transition the active swap chain render target out of the present state to avoid live references to the resource.
+         uint32_t swapChainIndex = 0;
+         if (!ext.swapChain->isEmpty() && ext.swapChain->acquireTexture(acquiredSemaphore.get(), &swapChainIndex)) {
+diff --git a/src/hle/rt64_present_queue.h b/src/hle/rt64_present_queue.h
+index 7bec992..0dd4eca 100644
+--- a/src/hle/rt64_present_queue.h
++++ b/src/hle/rt64_present_queue.h
+@@ -6,6 +6,7 @@
+ 
+ #include "common/rt64_profiling_timer.h"
+ #include "gui/rt64_inspector.h"
++#include "render/rt64_offscreen_swap_chain.h"
+ #include "render/rt64_vi_renderer.h"
+ 
+ #include "rt64_application_window.h"
+@@ -22,6 +23,7 @@ namespace RT64 {
+             ApplicationWindow *appWindow = nullptr;
+             RenderDevice *device = nullptr;
+             RenderSwapChain *swapChain = nullptr;
++            OffscreenSwapChain *offscreenSwapChain = nullptr; // Same object as swapChain when drawing offscreen.
+             RenderWorker *presentGraphicsWorker = nullptr;
+             WorkloadQueue *workloadQueue = nullptr;
+             SharedQueueResources *sharedResources = nullptr;
+diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
+index fd89301..370eaf5 100644
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -1909,6 +1909,7 @@ namespace RT64 {
+         if (fromEarlyPresent || viDifferent || fbChangesMade || screenChangesMade) {
+             // Push a new renderer event to the timeline for presenting this VI.
+             present.screenVI = newVI;
++            present.screenTime = std::chrono::steady_clock::now();
+             advancePresent(present, false);
+             ext.presentQueue->advanceToNextPresent();
+ 
+diff --git a/src/render/rt64_offscreen_swap_chain.cpp b/src/render/rt64_offscreen_swap_chain.cpp
+new file mode 100644
+index 0000000..e00f528
+--- /dev/null
++++ b/src/render/rt64_offscreen_swap_chain.cpp
+@@ -0,0 +1,59 @@
++//
++// RT64
++//
++
++#include "rt64_offscreen_swap_chain.h"
++
++namespace RT64 {
++    static const uint32_t BytesPerPixel = 4;
++    static const uint32_t RowAlignment = 256; // What D3D12 needs for a buffer that is the target of a texture copy.
++
++    static OffscreenOutput offscreenOutput;
++    std::atomic<uint64_t> offscreenSkippedFrames = 0;
++
++    void SetOffscreenOutput(const OffscreenOutput &output) {
++        offscreenOutput = output;
++    }
++
++    const OffscreenOutput &GetOffscreenOutput() {
++        return offscreenOutput;
++    }
++
++    OffscreenSwapChain::OffscreenSwapChain(RenderDevice *device, RenderWindow renderWindow, RenderFormat format, const OffscreenOutput &output) {
++        this->output = output;
++        this->renderWindow = renderWindow;
++        rowBytes = (output.width * BytesPerPixel + RowAlignment - 1) & ~(RowAlignment - 1);
++        texture = device->createTexture(RenderTextureDesc::ColorTarget(output.width, output.height, format));
++        texture->setName("Offscreen Output");
++        readbackBuffer = device->createBuffer(RenderBufferDesc::ReadbackBuffer(uint64_t(rowBytes) * output.height));
++        readbackBuffer->setName("Offscreen Output Readback");
++    }
++
++    void OffscreenSwapChain::copyToMemory(RenderCommandList *commandList) {
++        commandList->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(texture.get(), RenderTextureLayout::COPY_SOURCE));
++        commandList->copyTextureRegion(
++            RenderTextureCopyLocation::PlacedFootprint(readbackBuffer.get(), RenderFormat::B8G8R8A8_UNORM, output.width, output.height, 1, rowBytes / BytesPerPixel),
++            RenderTextureCopyLocation::Subresource(texture.get()));
++    }
++
++    bool OffscreenSwapChain::acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) {
++        *textureIndex = 0;
++        return true;
++    }
++
++    bool OffscreenSwapChain::present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) {
++        const void *pixels = readbackBuffer->map();
++        if (pixels != nullptr) {
++            frame.pixels = static_cast<const uint8_t *>(pixels);
++            frame.width = output.width;
++            frame.height = output.height;
++            frame.rowBytes = rowBytes;
++            output.callback(frame);
++
++            const RenderRange nothingWritten(0, 0);
++            readbackBuffer->unmap(0, &nothingWritten);
++        }
++
++        return true;
++    }
++};
+diff --git a/src/render/rt64_offscreen_swap_chain.h b/src/render/rt64_offscreen_swap_chain.h
+new file mode 100644
+index 0000000..59a3411
+--- /dev/null
++++ b/src/render/rt64_offscreen_swap_chain.h
+@@ -0,0 +1,69 @@
++//
++// RT64
++//
++
++#pragma once
++
++#include "rhi/rt64_render_interface.h"
++
++#include <atomic>
++#include <chrono>
++
++namespace RT64 {
++    // One finished picture. The pixels are only valid during the callback.
++    struct OffscreenFrame {
++        const uint8_t *pixels = nullptr; // B8G8R8A8, top row first.
++        uint32_t width = 0;
++        uint32_t height = 0;
++        uint32_t rowBytes = 0;
++        std::chrono::steady_clock::time_point screenTime; // When the VI asked for this picture.
++        std::chrono::steady_clock::time_point drawTime; // When drawing it into the output texture started.
++    };
++
++    // Called from the present thread.
++    using OffscreenFrameCallback = void(const OffscreenFrame &frame);
++
++    struct OffscreenOutput {
++        uint32_t width = 0;
++        uint32_t height = 0;
++        OffscreenFrameCallback *callback = nullptr;
++    };
++
++    // Must be set before Application::setup(). The application then never creates a swap chain for its window:
++    // every picture is drawn into a texture of this size, copied to memory and handed to the callback. Nothing
++    // waits for a display, so the window can stay hidden.
++    void SetOffscreenOutput(const OffscreenOutput &output);
++    const OffscreenOutput &GetOffscreenOutput();
++
++    // Pictures that were never drawn because a newer one was already waiting.
++    extern std::atomic<uint64_t> offscreenSkippedFrames;
++
++    struct OffscreenSwapChain : RenderSwapChain {
++        OffscreenOutput output;
++        RenderWindow renderWindow = {};
++        uint32_t rowBytes = 0;
++        std::unique_ptr<RenderTexture> texture;
++        std::unique_ptr<RenderBuffer> readbackBuffer;
++        OffscreenFrame frame;
++
++        OffscreenSwapChain(RenderDevice *device, RenderWindow renderWindow, RenderFormat format, const OffscreenOutput &output);
++
++        // Records the copy of the texture to memory. The caller must wait for the command list before present().
++        void copyToMemory(RenderCommandList *commandList);
++
++        bool present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
++        void wait() override { }
++        bool resize() override { return true; }
++        bool needsResize() const override { return false; }
++        void setVsyncEnabled(bool vsyncEnabled) override { }
++        bool isVsyncEnabled() const override { return false; }
++        uint32_t getWidth() const override { return output.width; }
++        uint32_t getHeight() const override { return output.height; }
++        RenderTexture *getTexture(uint32_t textureIndex) override { return texture.get(); }
++        uint32_t getTextureCount() const override { return 1; }
++        bool acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) override;
++        RenderWindow getWindow() const override { return renderWindow; }
++        bool isEmpty() const override { return false; }
++        uint32_t getRefreshRate() const override { return 0; }
++    };
++};

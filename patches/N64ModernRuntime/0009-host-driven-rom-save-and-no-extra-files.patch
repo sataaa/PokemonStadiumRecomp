@@ -1,0 +1,527 @@
+diff --git a/librecomp/CMakeLists.txt b/librecomp/CMakeLists.txt
+index a2fc140..e090809 100644
+--- a/librecomp/CMakeLists.txt
++++ b/librecomp/CMakeLists.txt
+@@ -77,6 +77,12 @@ if (WITH_DEV_DIVERGENCE)
+     target_compile_definitions(librecomp PUBLIC PSR_DIVERGENCE_TOOLS)
+ endif()
+ 
++# For programs that may only write the files they were told to write.
++option(RECOMP_NO_DIAGNOSTIC_FILES "Never create log, dump or manifest files" OFF)
++if (RECOMP_NO_DIAGNOSTIC_FILES)
++    target_compile_definitions(librecomp PUBLIC RECOMP_NO_DIAGNOSTIC_FILES)
++endif()
++
+ if (WIN32)
+     add_compile_definitions(NOMINMAX)
+ endif()
+diff --git a/librecomp/include/librecomp/diagnostic_files.hpp b/librecomp/include/librecomp/diagnostic_files.hpp
+new file mode 100644
+index 0000000..a40a378
+--- /dev/null
++++ b/librecomp/include/librecomp/diagnostic_files.hpp
+@@ -0,0 +1,20 @@
++#ifndef __LIBRECOMP_DIAGNOSTIC_FILES_HPP__
++#define __LIBRECOMP_DIAGNOSTIC_FILES_HPP__
++
++#include <cstdio>
++
++// Files nobody asked for (crash logs, coverage manifests, dumps) go through here. A build with
++// RECOMP_NO_DIAGNOSTIC_FILES never creates or reads one: the callers see a file that cannot be opened.
++namespace recomp {
++#ifdef RECOMP_NO_DIAGNOSTIC_FILES
++    constexpr bool diagnostic_files = false;
++#else
++    constexpr bool diagnostic_files = true;
++#endif
++
++    inline FILE* open_diagnostic_file(const char* path, const char* mode) {
++        return diagnostic_files ? std::fopen(path, mode) : nullptr;
++    }
++}
++
++#endif
+diff --git a/librecomp/include/librecomp/game.hpp b/librecomp/include/librecomp/game.hpp
+index 73646cf..df7fee4 100644
+--- a/librecomp/include/librecomp/game.hpp
++++ b/librecomp/include/librecomp/game.hpp
+@@ -94,6 +94,10 @@ namespace recomp {
+     bool load_stored_rom(std::u8string& game_id);
+     RomValidationError select_rom(const std::filesystem::path& rom_path, std::u8string& game_id);
+     bool is_rom_valid(std::u8string& game_id);
++    // For programs that are handed their files by someone else. The ROM is used from memory, no copy of it is
++    // stored, and mods are neither looked for nor given a folder. Call after register_game and before start.
++    // Returns false if the ROM isn't the one the game expects.
++    bool provide_rom(const std::u8string& game_id, std::vector<uint8_t>&& rom_data);
+     bool is_rom_loaded();
+     void set_rom_contents(std::vector<uint8_t>&& new_rom);
+     std::span<const uint8_t> get_rom();
+diff --git a/librecomp/include/librecomp/gbcart.hpp b/librecomp/include/librecomp/gbcart.hpp
+index a9d0ce1..eef0f4e 100644
+--- a/librecomp/include/librecomp/gbcart.hpp
++++ b/librecomp/include/librecomp/gbcart.hpp
+@@ -37,6 +37,10 @@ namespace librecomp::gbcart {
+     // this is a shutdown backstop (call from the quit path).
+     void flush_all();
+ 
++    // Like flush_all, and no save file is written after it. For a process that
++    // is about to be ended from outside the game's threads.
++    void close_all();
++
+     // Diagnostic: dump the always-on block-I/O ring (last `tail` entries + a
+     // summary of which ROM banks were read) to `path`. Lets a probe see exactly
+     // which cart addresses/banks a feature (e.g. GB Tower's full-cart read) walks
+diff --git a/librecomp/src/gbcart.cpp b/librecomp/src/gbcart.cpp
+index 463bb4b..4c6e918 100644
+--- a/librecomp/src/gbcart.cpp
++++ b/librecomp/src/gbcart.cpp
+@@ -59,6 +59,9 @@ namespace {
+         }
+     }
+ 
++    // Set by close_all. Guarded by port_mutex.
++    bool saves_closed = false;
++
+     struct Cartridge {
+         std::filesystem::path rom_path;
+         std::filesystem::path save_path;
+@@ -258,7 +261,7 @@ namespace {
+         }
+ 
+         void flush_save() {
+-            if (!dirty || save_path.empty()) {
++            if (saves_closed || !dirty || save_path.empty()) {
+                 return;
+             }
+             std::ofstream file(save_path, std::ios::binary | std::ios::trunc);
+@@ -556,6 +559,16 @@ void flush_all() {
+     }
+ }
+ 
++void close_all() {
++    std::scoped_lock lock(port_mutex);
++    for (Port& p : ports) {
++        if (p.configured) {
++            p.cart.flush_save();
++        }
++    }
++    saves_closed = true;
++}
++
+ void ring_dump(const char* path, int tail) {
+     std::scoped_lock lock(port_mutex);
+     std::ofstream f(path, std::ios::trunc);
+diff --git a/librecomp/src/overlays.cpp b/librecomp/src/overlays.cpp
+index 1ec493f..249e318 100644
+--- a/librecomp/src/overlays.cpp
++++ b/librecomp/src/overlays.cpp
+@@ -29,6 +29,7 @@
+ //
+ // ---------------------------------------------------------------------
+ 
++#include "librecomp/diagnostic_files.hpp"
+ #include <algorithm>
+ #include <atomic>
+ #include <cassert>
+@@ -1346,7 +1347,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
+                 // Diagnostic dump written to the working directory (next to the
+                 // exe for a packaged build) — never an absolute machine path.
+                 snprintf(path, sizeof(path), "hash_miss_id_%X.bin", id);
+-                FILE* f = fopen(path, "wb");
++                FILE* f = recomp::open_diagnostic_file(path, "wb");
+                 if (f) {
+                     if (paddr + dump_size <= (8u * 1024u * 1024u)) {
+                         for (size_t i = 0; i < dump_size; i++) {
+@@ -2044,9 +2045,9 @@ static int32_t g_last_lookup_miss_addr = 0;
+ static FILE* open_last_error_log(const char* mode) {
+     // Working-directory-relative (next to the exe for a packaged build); fall
+     // back to a build/ subdir if one exists. Never an absolute machine path.
+-    FILE* f = fopen("last_error.log", mode);
++    FILE* f = recomp::open_diagnostic_file("last_error.log", mode);
+     if (f == nullptr) {
+-        f = fopen("build/last_error.log", mode);
++        f = recomp::open_diagnostic_file("build/last_error.log", mode);
+     }
+     return f;
+ }
+@@ -2635,8 +2636,10 @@ static const std::string& cache_root() {
+ // Ensure <root>/<sub> exists and return its path. <sub> may contain '/'.
+ static std::string cache_subdir(const std::string& sub) {
+     std::string dir = cache_root() + "/" + sub;
+-    std::error_code ec;
+-    std::filesystem::create_directories(dir, ec);
++    if (recomp::diagnostic_files) {
++        std::error_code ec;
++        std::filesystem::create_directories(dir, ec);
++    }
+     return dir;
+ }
+ 
+@@ -2644,21 +2647,21 @@ static FILE* open_runtime_captures(const char* mode) {
+     const bool writing = (mode[0] == 'w' || mode[0] == 'a');
+     if (writing) {
+         std::string path = cache_subdir("coverage") + "/runtime_captures.json";
+-        FILE* f = fopen(path.c_str(), mode);
++        FILE* f = recomp::open_diagnostic_file(path.c_str(), mode);
+         if (f != nullptr) {
+             return f;
+         }
+         // coverage/ unwritable — fall back to the legacy locations.
+     } else {
+         std::string covpath = cache_root() + "/coverage/runtime_captures.json";
+-        FILE* f = fopen(covpath.c_str(), mode);
++        FILE* f = recomp::open_diagnostic_file(covpath.c_str(), mode);
+         if (f != nullptr) {
+             return f;
+         }
+     }
+-    FILE* f = fopen("build/runtime_captures.json", mode);
++    FILE* f = recomp::open_diagnostic_file("build/runtime_captures.json", mode);
+     if (f == nullptr) {
+-        f = fopen("runtime_captures.json", mode);
++        f = recomp::open_diagnostic_file("runtime_captures.json", mode);
+     }
+     return f;
+ }
+@@ -2792,7 +2795,7 @@ static void persist_fragment_manifest_locked() {
+         return;
+     }
+     std::string path = cache_subdir("coverage") + "/fragment_manifest.json";
+-    FILE* f = fopen(path.c_str(), "w");
++    FILE* f = recomp::open_diagnostic_file(path.c_str(), "w");
+     if (f == nullptr) {
+         return;
+     }
+@@ -2830,7 +2833,7 @@ static void ensure_jit_cache_reserved() {
+     if (std::filesystem::exists(readme, ec)) {
+         return;
+     }
+-    FILE* f = fopen(readme.c_str(), "w");
++    FILE* f = recomp::open_diagnostic_file(readme.c_str(), "w");
+     if (f == nullptr) {
+         return;
+     }
+@@ -2853,7 +2856,7 @@ static void ensure_jit_cache_reserved() {
+ // the func_map write lock (init_overlays' FuncMapWriteLock) so the g_frag_cands
+ // writes are safe.
+ static void load_fragment_manifest() {
+-    if (!frag_jit_enabled() || !frag_cache_enabled()) {
++    if (!recomp::diagnostic_files || !frag_jit_enabled() || !frag_cache_enabled()) {
+         return;
+     }
+     std::string path = cache_root() + "/coverage/fragment_manifest.json";
+@@ -5061,9 +5064,9 @@ extern "C" void recomp_capture_interp_target(uint32_t addr) {
+ // guaranteed reloc offset (pointer-site) from REAL section data rather
+ // than guessing addresses.
+ extern "C" void recomp_debug_dump_loaded_sections(void) {
+-    FILE* f = fopen("build/loaded_sections.json", "w");
++    FILE* f = recomp::open_diagnostic_file("build/loaded_sections.json", "w");
+     if (f == nullptr) {
+-        f = fopen("loaded_sections.json", "w");
++        f = recomp::open_diagnostic_file("loaded_sections.json", "w");
+     }
+     if (f == nullptr) {
+         return;
+diff --git a/librecomp/src/pi.cpp b/librecomp/src/pi.cpp
+index 1a28397..14f4fce 100644
+--- a/librecomp/src/pi.cpp
++++ b/librecomp/src/pi.cpp
+@@ -15,6 +15,7 @@
+ //
+ // ---------------------------------------------------------------------
+ 
++#include "librecomp/diagnostic_files.hpp"
+ #include <memory>
+ #include <fstream>
+ #include <array>
+@@ -90,7 +91,7 @@ extern "C" int64_t recomp_pi_fill_dump(const char* path) {
+     uint64_t count = std::min<uint64_t>(write_index, kPiFillCap);
+     uint64_t start = write_index - count;
+ 
+-    FILE* f = std::fopen(path, "wb");
++    FILE* f = recomp::open_diagnostic_file(path, "wb");
+     if (f == nullptr) {
+         return -1;
+     }
+@@ -383,6 +384,14 @@ struct {
+     // Used to tell the consumer thread that the saving thread is ready for a file swap.
+     moodycamel::LightweightSemaphore swap_file_ready_sempahore;
+     std::mutex save_buffer_mutex;
++    // Set when the file belongs to someone else, see set_external_save_file.
++    bool external_file = false;
++    // Counts the writes to the buffer. The file holds the buffer as it was at written_changes.
++    std::atomic<uint64_t> changes = 0;
++    uint64_t written_changes = 0;
++    bool closed = false;
++    // Held while the file is written. Guards the two fields above.
++    std::mutex save_file_mutex;
+ } save_context;
+ 
+ const std::u8string save_folder = u8"saves";
+@@ -393,7 +402,15 @@ std::filesystem::path ultramodern::get_save_file_path() {
+     return save_context.save_file_path;
+ }
+ 
++void ultramodern::set_external_save_file(const std::filesystem::path& path) {
++    save_context.save_file_path = path;
++    save_context.external_file = true;
++}
++
+ void set_save_file_path(const std::u8string& subfolder, const std::u8string& name) {
++    if (save_context.external_file) {
++        return;
++    }
+     std::filesystem::path dir = config_path / save_folder;
+     // A session can redirect saves, e.g. a netplay guest playing on a copy of
+     // the host's save that must never overwrite its own.
+@@ -406,7 +423,73 @@ void set_save_file_path(const std::u8string& subfolder, const std::u8string& nam
+     save_context.save_file_path = dir / (name + u8".bin");
+ }
+ 
++void update_save_file();
++
++// Replaces the file in one step, so that a reader or an interrupted write never sees half a save.
++static bool replace_save_file(const std::vector<char>& contents) {
++    const std::filesystem::path& path = save_context.save_file_path;
++    std::filesystem::path temp_path{path};
++    temp_path += u8".temp";
++
++    std::error_code ec;
++    {
++        std::ofstream file{temp_path, std::ios_base::binary | std::ios_base::trunc};
++        file.write(contents.data(), contents.size());
++        file.close();
++        if (!file.good()) {
++            std::filesystem::remove(temp_path, ec);
++            return false;
++        }
++    }
++    std::filesystem::rename(temp_path, path, ec);
++    if (ec) {
++        std::fprintf(stderr, "[save] could not replace the save file: %s\n", ec.message().c_str());
++        std::error_code ignored;
++        std::filesystem::remove(temp_path, ignored);
++        return false;
++    }
++    return true;
++}
++
++static bool flush_external_save_file(bool final_flush) {
++    std::lock_guard file_lock{ save_context.save_file_mutex };
++    if (save_context.closed) {
++        return save_context.written_changes == save_context.changes;
++    }
++
++    std::vector<char> contents;
++    uint64_t changes;
++    {
++        std::lock_guard lock{ save_context.save_buffer_mutex };
++        changes = save_context.changes;
++        if (changes != save_context.written_changes) {
++            contents = save_context.save_buffer;
++        }
++    }
++    const bool ok = (changes == save_context.written_changes) || replace_save_file(contents);
++    if (ok) {
++        save_context.written_changes = changes;
++    }
++    save_context.closed = final_flush;
++    return ok;
++}
++
++bool ultramodern::flush_save_file(bool final_flush) {
++    if (save_context.external_file) {
++        return flush_external_save_file(final_flush);
++    }
++    update_save_file();
++    return true;
++}
++
+ void update_save_file() {
++    if (save_context.external_file) {
++        if (!flush_external_save_file(false)) {
++            ultramodern::error_handling::message_box("Failed to write to the save file.");
++        }
++        return;
++    }
++
+     bool saving_failed = false;
+     {
+         std::ofstream save_file = recomp::open_output_file_with_backup(ultramodern::get_save_file_path(), std::ios_base::binary);
+@@ -464,6 +547,7 @@ void save_write_ptr(const void* in, uint32_t offset, uint32_t count) {
+     {
+         std::lock_guard lock{ save_context.save_buffer_mutex };
+         std::memcpy(save_context.save_buffer.data() + offset, in, count);
++        save_context.changes++;
+     }
+ 
+     save_context.write_sempahore.signal();
+@@ -477,6 +561,7 @@ void save_write(RDRAM_ARG PTR(void) rdram_address, uint32_t offset, uint32_t cou
+         for (uint32_t pos = 0; pos < count; ++pos) {
+             save_context.save_buffer[offset + pos] = MEM_B(pos, rdram_address);
+         }
++        save_context.changes++;
+     }
+ 
+     save_context.write_sempahore.signal();
+@@ -498,6 +583,7 @@ void save_clear(uint32_t start, uint32_t size, char value) {
+         std::lock_guard lock{ save_context.save_buffer_mutex };
+         auto first = save_context.save_buffer.begin() + start;
+         std::fill(first, first + size, value);
++        save_context.changes++;
+     }
+ 
+     save_context.write_sempahore.signal();
+@@ -524,14 +610,18 @@ void read_save_file() {
+     std::filesystem::path save_file_path = ultramodern::get_save_file_path();
+ 
+     // Ensure the save file directory exists.
+-    std::filesystem::create_directories(save_file_path.parent_path());
++    if (!save_context.external_file) {
++        std::filesystem::create_directories(save_file_path.parent_path());
++    }
+ 
+     const char blank_value =
+         recomp::get_save_type() == recomp::SaveType::Flashram ? static_cast<char>(0xFF) : 0;
+     std::fill(save_context.save_buffer.begin(), save_context.save_buffer.end(), blank_value);
+ 
+     // Read the save file if it exists.
+-    std::ifstream save_file = recomp::open_input_file_with_backup(save_file_path, std::ios_base::binary);
++    std::ifstream save_file = save_context.external_file
++        ? std::ifstream{ save_file_path, std::ios_base::binary }
++        : recomp::open_input_file_with_backup(save_file_path, std::ios_base::binary);
+     if (save_file.good()) {
+         save_file.read(save_context.save_buffer.data(), save_context.save_buffer.size());
+     }
+diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
+index 342dff4..5832774 100644
+--- a/librecomp/src/recomp.cpp
++++ b/librecomp/src/recomp.cpp
+@@ -66,6 +66,8 @@ std::mutex mod_context_mutex{};
+ 
+ // Global variables
+ std::filesystem::path config_path;
++// The ROM came from provide_rom, so nothing in the config path is used.
++static bool rom_provided = false;
+ // Maps game_id to the game's entry.
+ std::unordered_map<std::u8string, recomp::GameEntry> game_roms {};
+ // The global mod context.
+@@ -99,6 +101,9 @@ bool recomp::register_game(const recomp::GameEntry& entry) {
+ 
+ void recomp::mods::initialize_mods() {
+     N64Recomp::live_recompiler_init();
++    if (rom_provided) {
++        return;
++    }
+     std::filesystem::create_directories(config_path / mods_directory);
+     std::filesystem::create_directories(config_path / mod_config_directory);
+     mod_context->set_mods_config_path(config_path / "mods.json");
+@@ -111,6 +116,9 @@ void recomp::mods::register_embedded_mod(const std::string &mod_id, std::span<co
+ }
+ 
+ void recomp::mods::scan_mods() {
++    if (rom_provided) {
++        return;
++    }
+     std::vector<recomp::mods::ModOpenErrorDetails> mod_open_errors;
+     {
+         std::lock_guard mod_lock{ mod_context_mutex };
+@@ -213,7 +221,21 @@ bool recomp::is_rom_valid(std::u8string& game_id) {
+     return valid_game_roms.contains(game_id);
+ }
+ 
++bool recomp::provide_rom(const std::u8string& game_id, std::vector<uint8_t>&& rom_data) {
++    auto find_it = game_roms.find(game_id);
++    if (find_it == game_roms.end() || !check_hash(rom_data, find_it->second.rom_hash)) {
++        return false;
++    }
++    recomp::set_rom_contents(std::move(rom_data));
++    valid_game_roms.insert(game_id);
++    rom_provided = true;
++    return true;
++}
++
+ void recomp::check_all_stored_roms() {
++    if (rom_provided) {
++        return;
++    }
+     // Any game whose cached ROM still passes the hash check is marked valid.
+     for (const auto& rom_entry : game_roms) {
+         if (check_stored_rom(rom_entry.second)) {
+@@ -223,6 +245,9 @@ void recomp::check_all_stored_roms() {
+ }
+ 
+ bool recomp::load_stored_rom(std::u8string& game_id) {
++    if (rom_provided) {
++        return is_rom_valid(game_id);
++    }
+     auto find_it = game_roms.find(game_id);
+ 
+     if (find_it == game_roms.end()) {
+diff --git a/librecomp/src/rsp.cpp b/librecomp/src/rsp.cpp
+index 1407dc1..bd8e41f 100644
+--- a/librecomp/src/rsp.cpp
++++ b/librecomp/src/rsp.cpp
+@@ -19,6 +19,7 @@
+ //
+ // ---------------------------------------------------------------------
+ 
++#include "librecomp/diagnostic_files.hpp"
+ #include <atomic>
+ #include <algorithm>
+ #include <cassert>
+@@ -333,7 +334,7 @@ extern "C" int64_t recomp_rsp_dma_dump(const char* path) {
+     uint64_t count = std::min<uint64_t>(write_index, g_rsp_dma_trace_cap);
+     uint64_t start = write_index - count;
+ 
+-    FILE* f = std::fopen(path, "wb");
++    FILE* f = recomp::open_diagnostic_file(path, "wb");
+     if (f == nullptr) {
+         return -1;
+     }
+@@ -480,7 +481,7 @@ bool recomp::rsp::run_task(uint8_t* rdram, const OSTask* task) {
+                 }
+                 fprintf(stderr, "\n");
+                 // Save the cmd list to a file for offline simulation.
+-                FILE* f = fopen("audio_task_corrupt.bin", "wb");
++                FILE* f = recomp::open_diagnostic_file("audio_task_corrupt.bin", "wb");
+                 if (f) {
+                     uint32_t paddr = (uint32_t)task->t.data_ptr & 0xFFFFFF;
+                     uint32_t size  = (uint32_t)task->t.data_size;
+diff --git a/librecomp/src/sp.cpp b/librecomp/src/sp.cpp
+index 68fcedb..646763d 100644
+--- a/librecomp/src/sp.cpp
++++ b/librecomp/src/sp.cpp
+@@ -12,6 +12,7 @@
+ //
+ // ---------------------------------------------------------------------
+ 
++#include "librecomp/diagnostic_files.hpp"
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+@@ -276,7 +277,7 @@ extern "C" void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
+                                           task->t.data_size);
+     }
+     // For debugging
+-    if (dump_frame) {
++    if (recomp::diagnostic_files && dump_frame) {
+         char addr_str[32];
+         constexpr size_t ram_size = 0x800000;
+         std::unique_ptr<char[]> ram_unswapped = std::make_unique<char[]>(ram_size);
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index c2a4f17..555cfe6 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -41,6 +41,11 @@ void init_thread_cleanup();
+ // Saving
+ void change_save_file(const std::u8string& subfolder, const std::u8string& name);
+ std::filesystem::path get_save_file_path();
++// Uses exactly this file instead of one in the config path. No backup is left next to it. Call before start_game.
++void set_external_save_file(const std::filesystem::path& path);
++// Writes what the game saved so far, if it isn't on disk yet. Returns false if that failed.
++// With final_flush nothing is written after this call, so the file can't change any more.
++bool flush_save_file(bool final_flush = false);
+ 
+ // Thread queues.
+ constexpr PTR(PTR(OSThread)) running_queue = (PTR(PTR(OSThread)))-1;

@@ -38,7 +38,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#ifndef PV_SPOKE
 #include <commdlg.h>
+#endif
 #include <dbghelp.h>
 #else
 #include <sys/stat.h>
@@ -101,6 +103,11 @@ std::filesystem::path app_file(const std::string& name) {
 // C-callable variant for extras.c (see app_paths.h).
 extern "C" const char* psr_app_file_c(const char* name, char* out, unsigned long out_size) {
     if (out == nullptr || out_size == 0) return "";
+#ifdef PV_SPOKE
+    // No files of our own: what would go there is in the log as well.
+    std::snprintf(out, out_size, "NUL");
+    return out;
+#endif
     const std::string p = pkmnstadium::app_file(name != nullptr ? name : "").string();
     std::snprintf(out, out_size, "%s", p.c_str());
     return out;
@@ -126,6 +133,10 @@ extern "C" const char* psr_app_file_c(const char* name, char* out, unsigned long
 #include "battle_panel.h"
 #include "language.h"
 #include "netplay_probe.h"
+#ifdef PV_SPOKE
+#include "pv_spoke.h"
+#include "pvproto.h"
+#endif
 
 extern "C" void recomp_entrypoint(uint8_t* rdram, recomp_context* ctx);
 
@@ -712,8 +723,21 @@ static void psr_audio_cb(void* /*ud*/, Uint8* stream, int len) {
     SDL_UnlockMutex(g_audio_mtx);
     g_last_pull_ms.store(psr_perf_now_ms(), std::memory_order_relaxed);
     float* out = reinterpret_cast<float*>(stream);
+#ifdef PV_SPOKE
+    // Ramps to a new volume over one buffer, a jump would click.
+    static float gain = 0.0f;
+    const float target = pkmnstadium::pv_spoke::volume();
+    const float step = (target - gain) / (float)(frames > 0 ? frames : 1);
+    for (int f = 0; f < frames; ++f) {
+        gain += step;
+        for (int c = 0; c < output_channels; ++c)
+            out[f * output_channels + c] = (float)tmp[f * output_channels + c] * (1.0f / 32768.0f) * gain;
+    }
+    gain = target;
+#else
     for (int i = 0; i < frames * output_channels; ++i)
         out[i] = (float)tmp[i] * (1.0f / 32768.0f);
+#endif
     recomp_audio_debug_push_i16("t3_bridge_out", tmp.data(), frames,
                                 (double)output_sample_rate, output_channels);
 }
@@ -1255,7 +1279,11 @@ static const char* select_audio_device() {
 
     // (1) Explicit pin always wins. Resolved as PSR_AUDIO_DEVICE > launcher.cfg
     // `audio_device` (Settings > Audio output) > empty (follow system default).
+#ifdef PV_SPOKE
+    const std::string want_s;
+#else
     const std::string want_s = pkmnstadium::recompui::startup_audio_device();
+#endif
     const char* want = want_s.empty() ? nullptr : want_s.c_str();
     if (want && want[0]) {
         for (int i = 0; i < count; i++) {
@@ -1315,6 +1343,7 @@ extern "C" unsigned psr_query_wasapi_mix_rate(void);
 
 static void reset_audio(uint32_t output_freq) {
     bool use_bridge = audio_bridge_enabled();
+#ifndef PV_SPOKE
     // ---- Native WASAPI render path (cpal-style: event-driven, shared-mode, native
     // mix format, default engine buffer, Pro-Audio thread). Bypasses SDL2 audio so
     // we can A/B against it by ear. The bridge still produces the PCM; only the
@@ -1338,6 +1367,7 @@ static void reset_audio(uint32_t output_freq) {
         fprintf(stderr, "[PSR][audio] WASAPI render failed to start â€” falling back to SDL\n");
         // fall through to the SDL path below
     }
+#endif
     SDL_AudioSpec spec_desired{};
     spec_desired.freq    = (int)output_freq;
     spec_desired.format  = AUDIO_F32;
@@ -1371,6 +1401,16 @@ static void reset_audio(uint32_t output_freq) {
     SDL_AudioSpec obtained{};
     audio_device = SDL_OpenAudioDevice(dev_name, false, &spec_desired, &obtained,
                                        SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+#ifdef PV_SPOKE
+    if (audio_device == 0) {
+        // The game paces itself by how fast its sound is played, so it needs a
+        // device even when the computer has none. SDL's dummy one plays to nobody.
+        fprintf(stderr, "[PSR][audio] no audio device (%s), playing without sound\n", SDL_GetError());
+        SDL_AudioQuit();
+        if (SDL_AudioInit("dummy") == 0)
+            audio_device = SDL_OpenAudioDevice(nullptr, false, &spec_desired, &obtained, 0);
+    }
+#endif
     if (audio_device == 0) {
         fprintf(stderr, "SDL error opening audio device: %s\n", SDL_GetError());
         std::exit(EXIT_FAILURE);
@@ -1381,7 +1421,9 @@ static void reset_audio(uint32_t output_freq) {
     // Report the TRUE WASAPI engine mix format + device period. If this rate differs
     // from `obtained` above, Windows is doing a hidden shared-mode resample (the
     // double-resample suspect) â€” target it to eliminate the second SRC.
+#ifndef PV_SPOKE
     psr_log_wasapi_mix_format();
+#endif
     fprintf(stderr, "[PSR][audio] driver=%s  desired=%dHz F32 %dch samp=%d  "
             "obtained=%dHz fmt=0x%04x %dch samp=%d\n",
             SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
@@ -1398,7 +1440,9 @@ static void reset_audio(uint32_t output_freq) {
     }
     // Start the T5 WASAPI-loopback tap if requested (needs RECOMP_AUDIO_DEBUG too).
     // Captures exactly what Windows sends the endpoint â€” the first tap past T3.
+#ifndef PV_SPOKE
     psr_audio_t5_start();
+#endif
     SDL_PauseAudioDevice(audio_device, 0);
 }
 
@@ -1423,7 +1467,11 @@ static ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callba
     g_window = SDL_CreateWindow(
         "Pokemon Stadium (PokemonStadiumRecomp)",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+#ifdef PV_SPOKE
+        960, 720,
+#else
         pkmnstadium::widescreen::enabled() ? 1280 : 960, 720,
+#endif
 #if defined(__ANDROID__)
         // Without the Vulkan flag SDL claims the Android surface for OpenGL, and
         // RT64 can no longer create its own Vulkan surface on it.
@@ -1437,8 +1485,10 @@ static ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callba
         std::exit(EXIT_FAILURE);
     }
     window = g_window;
+#ifndef PV_SPOKE // the renderer only wants a handle, the picture goes to the host
     fprintf(stderr, "[PSR] create_window: ShowWindow\n"); fflush(stderr);
     SDL_ShowWindow(g_window);
+#endif
 
     SDL_SysWMinfo wmInfo;
     SDL_VERSION(&wmInfo.version);
@@ -1465,6 +1515,13 @@ static ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callba
 // which is consistent so long as TAB isn't being held at toggle time.
 static std::atomic<bool> s_turbo_persistent{false};
 
+#ifdef PV_SPOKE
+// Keeps the hidden window responsive. The host ends the game, not the window.
+static void update_gfx(void*) {
+    SDL_PumpEvents();
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+}
+#else
 static void update_gfx(void*) {
     pkmnstadium::widescreen::poll();
 
@@ -1513,6 +1570,56 @@ static void update_gfx(void*) {
     }
 }
 
+#endif // PV_SPOKE
+
+#ifdef PV_SPOKE
+// ---- Input: the host sends the state of every port --------------------------
+
+static void poll_inputs() {}
+
+static bool port_present(int port) {
+    // A port with a Transfer Pak has a controller, or the game would never look for the pak.
+    return pkmnstadium::pv_spoke::pad(port).plugged || pkmnstadium::transfer_pak::has_transfer_pak(port);
+}
+
+static bool get_probed_input(int port, uint16_t* buttons_out, float* x_out, float* y_out) {
+    static constexpr struct { uint32_t pad; uint16_t n64; } map[] = {
+        {PV_PAD_A, 0x8000},      {PV_PAD_B, 0x4000},      {PV_PAD_Z, 0x2000},      {PV_PAD_START, 0x1000},
+        {PV_PAD_UP, 0x0800},     {PV_PAD_DOWN, 0x0400},   {PV_PAD_LEFT, 0x0200},   {PV_PAD_RIGHT, 0x0100},
+        {PV_PAD_L, 0x0020},      {PV_PAD_R, 0x0010},      {PV_PAD_C_UP, 0x0008},   {PV_PAD_C_DOWN, 0x0004},
+        {PV_PAD_C_LEFT, 0x0002}, {PV_PAD_C_RIGHT, 0x0001},
+    };
+    const pkmnstadium::pv_spoke::Pad pad = pkmnstadium::pv_spoke::pad(port);
+    uint16_t buttons = 0;
+    for (const auto& m : map) {
+        if (pad.buttons & m.pad) buttons |= m.n64;
+    }
+    *buttons_out = buttons;
+    // The runtime turns this back into (int8_t)(127 * x). The half keeps rounding
+    // from losing a step.
+    const auto scaled = [](int8_t v) {
+        const float f = (float)std::max<int>(v, -127);
+        return v == 0 ? 0.0f : std::clamp((f + (v > 0 ? 0.5f : -0.5f)) / 127.0f, -1.0f, 1.0f);
+    };
+    *x_out = scaled(pad.x);
+    *y_out = scaled(pad.y);
+    return port_present(port);
+}
+
+static void set_rumble(int port, bool on) {
+    pkmnstadium::pv_spoke::set_rumble(port, on);
+}
+
+static ultramodern::input::connected_device_info_t get_connected_device_info(int port) {
+    ultramodern::input::connected_device_info_t info{};
+    info.connected_device = port_present(port) ? ultramodern::input::Device::Controller
+                                               : ultramodern::input::Device::None;
+    // Any pak. The game asks the pak itself what it is.
+    info.connected_pak = pkmnstadium::transfer_pak::has_transfer_pak(port) ? ultramodern::input::Pak::RumblePak
+                                                                           : ultramodern::input::Pak::None;
+    return info;
+}
+#else
 // ---- Input (minimal SDL GameController-only; no gyro / no remap UI) --------
 // Per principles: no stub. If a real controller isn't connected, polling
 // returns zeroed input â€” the game runs as if the player is idle, which is
@@ -1854,9 +1961,11 @@ static ultramodern::input::connected_device_info_t get_connected_device_info(int
     return info;
 }
 
+#endif // PV_SPOKE
+
 // ---- Crash diagnostics ----------------------------------------------------
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PV_SPOKE) // pv_spoke.cpp has its own
 extern "C" const char* pkmnstadium_trace_at(uint64_t idx);
 extern "C" uint64_t pkmnstadium_trace_write_idx(void);
 extern "C" uint32_t pkmnstadium_trace_capacity(void);
@@ -1966,6 +2075,9 @@ static LONG CALLBACK psr_vectored_exception_logger(EXCEPTION_POINTERS* info) {
 // ---- Error handling -------------------------------------------------------
 
 static void error_message_box(const char* msg) {
+#ifdef PV_SPOKE
+    pkmnstadium::pv_spoke::report(msg);
+#else
     // Always-on persistent error log â€” this fires before
     // ultramodern::error_handling::quick_exit() terminates the process,
     // and stderr buffering can swallow the message in headless runs.
@@ -1979,6 +2091,7 @@ static void error_message_box(const char* msg) {
     fprintf(stderr, "[PSR ERROR] %s\n", msg);
     fflush(stderr);
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PokemonStadiumRecomp", msg, nullptr);
+#endif
 }
 
 // ---- Game thread name ----------------------------------------------------
@@ -1992,6 +2105,7 @@ static std::string get_game_thread_name(const OSThread* t) {
 // lookup.cpp defines this with C++ linkage (it's a .cpp file with no extern "C").
 gpr get_entrypoint_address();
 
+#ifndef PV_SPOKE
 // Load the community controller-mapping DB + the hardcoded 8BitDo 64 fallback
 // so unmapped pads (issue #15) are recognized by both the launcher and the game.
 // Must run after SDL_INIT_GAMECONTROLLER and before any SDL_IsGameController.
@@ -2017,6 +2131,7 @@ static void load_controller_mapping_db() {
     };
     for (const char* m : k_8bitdo64_maps) SDL_GameControllerAddMapping(m);
 }
+#endif
 
 int main(int argc, char** argv) {
     // Crash-localization breadcrumbs â€” flushed immediately so a silent
@@ -2053,7 +2168,11 @@ int main(int argc, char** argv) {
     }
 #endif
 
-#ifdef _WIN32
+#ifdef PV_SPOKE
+    pkmnstadium::pv_spoke::start(argc, argv);
+#endif
+
+#if defined(_WIN32) && !defined(PV_SPOKE)
     // Catch unhandled SEH exceptions from any thread (incl. game thread)
     // so silent crashes get diagnosed. Disable the Win32 error dialog
     // so the process exits immediately into our handler.
@@ -2073,9 +2192,11 @@ int main(int argc, char** argv) {
     // through the recompiled aspMain, diffs RDRAM against the captured
     // in-game result, and exits without booting the game. See
     // aspmain_replay.cpp for the capture/replay contract.
+#ifndef PV_SPOKE
     if (const char* replay_dir = std::getenv("PSR_ASPMAIN_REPLAY")) {
         return psr_aspmain_replay_main(replay_dir);
     }
+#endif
 
 #ifdef _WIN32
     // Force WASAPI for stable sample queueing.
@@ -2132,6 +2253,9 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
     }
 
+#ifdef PV_SPOKE
+    SDL_InitSubSystem(SDL_INIT_AUDIO); // no controllers, the host reads them
+#else
     SDL_InitSubSystem(SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER);
     // Deliver raw SDL_JOY* events too, not just SDL_CONTROLLER* ones, so the
     // rebind scan can capture inputs the GameController mapping can't express
@@ -2194,10 +2318,12 @@ int main(int argc, char** argv) {
         // Lock in the launcher's per-port device config for input routing.
         apply_launcher_input_config();
     }
+#endif // PV_SPOKE
 
     reset_audio(48000);
     std::fprintf(stderr, "[PSR] reset_audio done\n"); std::fflush(stderr);
 
+#ifndef PV_SPOKE
     // Start the dedicated Ares-oracle worker thread BEFORE the debug
     // server so all ares_* TCP commands route to that one thread (Ares'
     // libco scheduler uses thread_local state, so cothreads must be
@@ -2216,13 +2342,21 @@ int main(int argc, char** argv) {
     }
     pkmnstadium::dbg::start(debug_port);
     std::fprintf(stderr, "[PSR] debug server started on tcp:%d\n", debug_port); std::fflush(stderr);
+#endif
 
     recomp::Version project_version{0, 1, 0, ""};
+#ifdef PV_SPOKE
+    ultramodern::set_external_save_file(pkmnstadium::pv_spoke::save_path());
+    pkmnstadium::pv_spoke::enable_picture();
+#else
     recomp::register_config_path(std::filesystem::current_path());
+#endif
     pkmnstadium::transfer_pak::initialize();
+#ifndef PV_SPOKE
     // Connects and handshakes when PSR_NETPLAY is set (before the game starts,
     // so both machines boot into the same state).
     pkmnstadium::netplay::start();
+#endif
 
     // Resolve all launch-time graphics settings from launcher.cfg (+ env
     // overrides) and apply them BEFORE recomp::start creates the render context.
@@ -2235,6 +2369,15 @@ int main(int argc, char** argv) {
     {
         ultramodern::renderer::GraphicsConfig gconf = ultramodern::renderer::get_graphics_config();
 
+#ifdef PV_SPOKE
+        // The launcher's default settings.
+        gconf.wm_option = ultramodern::renderer::WindowMode::Windowed;
+        gconf.api_option = ultramodern::renderer::GraphicsApi::Auto;
+        gconf.ds_option = 2;
+        gconf.msaa_option = ultramodern::renderer::Antialiasing::MSAA4X;
+        gconf.ar_option = ultramodern::renderer::AspectRatio::Original;
+        ultramodern::renderer::set_graphics_config(gconf);
+#else
         gconf.wm_option = pkmnstadium::recompui::startup_fullscreen()
             ? ultramodern::renderer::WindowMode::Fullscreen
             : ultramodern::renderer::WindowMode::Windowed;
@@ -2264,6 +2407,7 @@ int main(int argc, char** argv) {
             gconf.wm_option == ultramodern::renderer::WindowMode::Fullscreen ? "fullscreen" : "windowed",
             api.c_str(), gconf.ds_option, pkmnstadium::recompui::startup_msaa(),
             pkmnstadium::widescreen::enabled() ? "widescreen" : "4:3");
+#endif
     }
 
     recomp::GameEntry game{};
@@ -2298,7 +2442,9 @@ int main(int argc, char** argv) {
     game.on_init_callback = [](uint8_t* rdram, recomp_context* /*ctx*/) {
         // The ROM is in memory now (loaded at game start); swap in the other
         // language's text before the game reads it.
+#ifndef PV_SPOKE
         pkmnstadium::language::apply();
+#endif
         // gExpansionRAMStart at kseg0 0x80068B90 -> physical 0x00068B90.
         // Write u32 = 1 with XOR-3 byte order to match recompiled MEM_W.
         constexpr uint32_t paddr = 0x00068B90u;
@@ -2405,6 +2551,10 @@ int main(int argc, char** argv) {
     //   3. legacy "baserom.z64" next to the exe (or parent dir, dev layout).
     //   4. Win32 file-picker dialog. Loop until a valid ROM is chosen or
     //      the user cancels (which exits the runner).
+#ifdef PV_SPOKE
+    if (!recomp::provide_rom(game.game_id, pkmnstadium::pv_spoke::read_rom()))
+        pkmnstadium::pv_spoke::fail(PV_ERR_ROM, "the ROM is not Pokemon Stadium (US v1.0)");
+#else
     {
         std::u8string game_id = game.game_id;
 
@@ -2522,6 +2672,8 @@ int main(int argc, char** argv) {
         }
     }
 
+#endif // PV_SPOKE
+
     // Defer start_game until after recomp::start has had a moment to spin
     // up the VI thread. The VI thread's update_vi() reads next_state->mode
     // unconditionally, but mode only gets initialized to a real OSViMode
@@ -2539,6 +2691,10 @@ int main(int argc, char** argv) {
     // (update_vi would otherwise deref a null mode pointer on the first tick).
     std::thread([game_id = game.game_id]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+#ifdef PV_SPOKE
+        // 100 ms is a guess. Wait for the VI thread's first ticks, however long they take.
+        while (pkmnstadium::dbg::g_vi_ticks.load() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#endif
         recomp::start_game(game_id);
         std::fprintf(stderr, "[PSR] start_game fired\n"); std::fflush(stderr);
     }).detach();
@@ -2600,6 +2756,8 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "[PSR] recomp::start returned\n"); std::fflush(stderr);
     pkmnstadium::transfer_pak::shutdown();
+#ifndef PV_SPOKE
     pkmnstadium::netplay::shutdown();
+#endif
     return EXIT_SUCCESS;
 }

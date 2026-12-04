@@ -49,6 +49,9 @@
 #include "pokestadium_render.h"
 #include "debug_server.h"
 #include "recompui_launcher.h"
+#ifdef PV_SPOKE
+#include "pv_spoke.h"
+#endif
 
 static RT64::UserConfiguration::Antialiasing device_max_msaa = RT64::UserConfiguration::Antialiasing::None;
 static bool sample_positions_supported = false;
@@ -203,10 +206,12 @@ static void set_application_user_config(RT64::Application* application,
     // 60 frames per second, generating in-between frames from the game's 30 (the
     // game logic is unchanged). Fast motion can glitch for a frame (Dratini's body
     // splits). PSR_RT64_FPS=<n> overrides it for testing.
+#ifndef PV_SPOKE
     if (pkmnstadium::recompui::startup_framerate() == 60) {
         application->userConfig.refreshRate = RT64::UserConfiguration::RefreshRate::Manual;
         application->userConfig.refreshRateTarget = 60;
     }
+#endif
     if (const char* f = std::getenv("PSR_RT64_FPS")) {
         const int fps = std::atoi(f);
         if (fps >= 30 && fps <= 240) {
@@ -354,6 +359,9 @@ pokestadium::renderer::RT64Context::RT64Context(uint8_t* rdram,
 
     RT64::ApplicationConfiguration appConfig;
     appConfig.useConfigurationFile = false;
+#ifdef PV_SPOKE
+    appConfig.detectDataPath = false; // no folder of its own
+#endif
 
     app = std::make_unique<RT64::Application>(appCore, appConfig);
 
@@ -482,6 +490,9 @@ struct FrameStats {
                          frames / window, max_gap_ms, hitches, dls / window, dls ? dl_total_ms / dls : 0.0,
                          dl_max_ms, gpu_frames / window, gpu_frames ? gpu_us / 1000.0 / gpu_frames : 0.0,
                          gpu_max_us / 1000.0, shaders);
+#ifdef PV_SPOKE
+            pkmnstadium::pv_spoke::log_picture_stats(window);
+#endif
             const uint32_t keep_shaders = shaders;
             *this = FrameStats{};
             shaders = keep_shaders;

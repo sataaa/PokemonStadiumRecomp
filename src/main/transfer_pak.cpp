@@ -21,8 +21,10 @@
 #include "librecomp/gbcart.hpp"
 
 #include "app_paths.h"
+#ifndef PV_SPOKE
 #include "gen1recomp_bridge.h"
 #include "save_backup.h"
+#endif
 
 namespace pkmnstadium::transfer_pak {
 namespace {
@@ -116,7 +118,12 @@ namespace {
         // launcher.cfg the GUI writes, regardless of the process's working dir.
         const std::filesystem::path config_path =
             pkmnstadium::exe_dir() / "launcher.cfg";
+#ifdef PV_SPOKE
+        // Only what the host puts in the environment.
+        const std::unordered_map<std::string, std::string> config;
+#else
         const auto config = read_config_file(config_path);
+#endif
 
         for (int port = 0; port < port_count; port++) {
             const std::filesystem::path rom =
@@ -132,6 +139,7 @@ namespace {
                 save = rom;
                 save.replace_extension(".sav");
             }
+#ifndef PV_SPOKE // the host keeps the backups
             if (gen1recomp::is_slot(save)) {
                 save = gen1recomp::prepare_cart(port, save);
                 if (save.empty()) {
@@ -140,6 +148,7 @@ namespace {
             } else {
                 backup_save(save, save.stem().string());
             }
+#endif
             // Hand off to the shared cart model; it loads the file, picks the
             // MBC, and logs "[gbcart] port N configured".
             librecomp::gbcart::set_cart(port, rom, save);
@@ -161,10 +170,14 @@ bool has_transfer_pak(int port) {
 }
 
 void shutdown() {
+#ifdef PV_SPOKE
+    librecomp::gbcart::flush_all();
+#else
     if (std::getenv("PSR_GBRING") != nullptr) {
         librecomp::gbcart::ring_dump(app_file("gbcart_ring.txt").string().c_str(), 0);
     }
     librecomp::gbcart::flush_all();
     gen1recomp::finish_all();
+#endif
 }
 }
