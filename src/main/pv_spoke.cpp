@@ -238,8 +238,9 @@ uint64_t save_changes() {
 std::string flush_saves(bool final_flush) {
     const ULONGLONG deadline = GetTickCount64() + (final_flush ? exit_limit_ms : flush_limit_ms);
     std::string problem = "the game is still saving";
+    uint64_t before = 0;
     for (;;) {
-        const uint64_t before = save_changes();
+        before = save_changes();
         if (ultramodern::ms_since_save_change() >= save_quiet_ms && librecomp::gbcart::saves_settled()) {
             problem.clear();
             if (!ultramodern::flush_save_file()) problem = "failed to write the save file";
@@ -254,7 +255,11 @@ std::string flush_saves(bool final_flush) {
         if (GetTickCount64() >= deadline) break;
         Sleep(10);
     }
-    if (final_flush) librecomp::gbcart::close_all();
+    if (final_flush) {
+        ultramodern::flush_save_file(true);
+        librecomp::gbcart::close_all();
+        if (save_changes() != before) problem = "the game is still saving";
+    }
     return problem;
 }
 
