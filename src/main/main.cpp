@@ -1540,9 +1540,9 @@ static void update_gfx(void*) {
             //
             // So: signal quit (exited=true), then join the saving thread, which
             // flushes any pending save and returns quickly; THEN hard-exit past
-            // the joins that hang. Transfer Pak (.sav) writes are already
-            // write-through (transfer_pak.cpp flushes after every block);
-            // shutdown() merges carts backed by Gen1Recomp slots back into them.
+            // the joins that hang. Transfer Pak (.sav) files follow
+            // the cartridges half a second behind; shutdown() writes what is left
+            // and merges carts backed by Gen1Recomp slots back into them.
             ultramodern::quit();
             ultramodern::join_saving_thread();
             pkmnstadium::transfer_pak::shutdown();
@@ -2439,6 +2439,9 @@ int main(int argc, char** argv) {
     // hook for a one-time runtime-init fact. See TEMP_PATCHES.md
     // 'force-expansion-ram' entry (retired by this change).
     game.on_init_callback = [](uint8_t* rdram, recomp_context* /*ctx*/) {
+#ifdef PV_SPOKE
+        pkmnstadium::pv_spoke::set_memory(rdram);
+#endif
         // The ROM is in memory now (loaded at game start); swap in the other
         // language's text before the game reads it.
 #ifndef PV_SPOKE

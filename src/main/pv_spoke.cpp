@@ -12,6 +12,7 @@
 #include "pv_spoke.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -49,10 +50,20 @@ namespace {
 constexpr char game_id[] = "pokestadium";
 constexpr uintmax_t save_bytes = 0x20000; // 1 Mbit FlashRAM
 constexpr uintmax_t rom_bytes = 32u * 1024 * 1024;
+constexpr uint32_t console_bytes = 8u * 1024 * 1024;
 
 // A host that stops reading must not freeze the game: a write gets this long,
 // then the host counts as gone.
 constexpr DWORD write_timeout_ms = 1000;
+
+// The game saves in many small steps, and some saves change its own memory and one or
+// two Game Boy cartridges. A save is finished when no step followed for this long: when
+// Pokemon go to the console's storage, almost 200 ms lie between its own memory and the
+// cartridge.
+constexpr int64_t save_quiet_ms = 500;
+// How long a save may take to finish. The host waits 3 s for a flush, 2 s for the end.
+constexpr ULONGLONG flush_limit_ms = 2500;
+constexpr ULONGLONG exit_limit_ms = 1000;
 
 // Ending with abort()'s usual code 3 would look like PV_EXIT_HOST_LOST.
 constexpr UINT exit_aborted = 0x40000015; // STATUS_FATAL_APP_EXIT
@@ -81,6 +92,7 @@ struct State {
     std::atomic<bool> rumble[PV_PAD_PORTS];
     std::atomic<float> volume{0.0f};
     std::atomic<uint64_t> sequence{0};
+    std::atomic<const uint8_t*> memory{nullptr}; // the console's, once the game runs
 
     // Present thread writes, graphics thread reads once per period.
     std::mutex stats_mutex;
@@ -216,23 +228,70 @@ uint64_t pack(const PvPad& pad) {
     return bits;
 }
 
-// Writes Stadium's save and the Game Boy saves. Nothing changes them afterwards
-// when this is the final time.
-bool flush_saves(bool final_flush) {
-    const bool ok = ultramodern::flush_save_file(final_flush);
-    if (final_flush) {
-        librecomp::gbcart::close_all();
-    } else {
-        librecomp::gbcart::flush_all();
+uint64_t save_changes() {
+    return ultramodern::save_changes() + librecomp::gbcart::save_changes();
+}
+
+// Writes Stadium's save and the Game Boy saves, as they are between two saves of the
+// game: all of them belong together. Returns why it failed, or an empty text. Nothing
+// changes the files afterwards when this is the final time.
+std::string flush_saves(bool final_flush) {
+    const ULONGLONG deadline = GetTickCount64() + (final_flush ? exit_limit_ms : flush_limit_ms);
+    std::string problem = "the game is still saving";
+    for (;;) {
+        const uint64_t before = save_changes();
+        if (ultramodern::ms_since_save_change() >= save_quiet_ms && librecomp::gbcart::saves_settled()) {
+            problem.clear();
+            if (!ultramodern::flush_save_file()) problem = "failed to write the save file";
+            const std::array<bool, 4> written = librecomp::gbcart::flush_all();
+            for (size_t port = 0; port < written.size(); port++) {
+                if (!written[port]) problem = "failed to write the save in port " + std::to_string(port + 1);
+            }
+            // A save that began meanwhile may be in one file and not in the other.
+            if (save_changes() == before) break;
+            problem = "the game is still saving";
+        }
+        if (GetTickCount64() >= deadline) break;
+        Sleep(10);
     }
-    return ok;
+    if (final_flush) librecomp::gbcart::close_all();
+    return problem;
+}
+
+// For tests: the console's memory by its address in the game, and the RAM of the
+// cartridge in port n at 0x10000 * (n - 1).
+void send_memory(const PvRamRead& request) {
+    PvRamData answer = {request.request_id, request.region, request.address, 0, PV_ERR_BAD_MESSAGE};
+    std::vector<uint8_t> data(sizeof(answer));
+    if (request.length <= PV_DEBUG_RAM_MAX) {
+        std::vector<uint8_t> bytes(request.length);
+        bool ok = false;
+        if (request.region == PV_MEM_CART_RAM) {
+            ok = librecomp::gbcart::read_ram(int(request.address >> 16), request.address & 0xFFFF, bytes.size(),
+                                             bytes.data());
+        } else if (request.region == PV_MEM_BUS) {
+            const uint32_t offset = request.address - 0x80000000u;
+            const uint8_t* memory = state.memory;
+            ok = memory != nullptr && offset < console_bytes && request.length <= console_bytes - offset;
+            // Words are kept in the byte order of this machine.
+            for (uint32_t i = 0; ok && i < request.length; i++) bytes[i] = memory[(offset + i) ^ 3];
+        }
+        if (ok) {
+            answer.length = request.length;
+            answer.status = PV_ERR_NONE;
+            data.insert(data.end(), bytes.begin(), bytes.end());
+        }
+    }
+    std::memcpy(data.data(), &answer, sizeof(answer));
+    send(PV_MSG_DEBUG_RAM_DATA, 0, data.data(), data.size());
 }
 
 [[noreturn]] void finish(UINT code) {
     state.volume = 0.0f;
-    const bool saved = flush_saves(true);
-    if (!saved) send_error(PV_ERR_SAVE_WRITE, false, "failed to write the save file");
-    PV_LOG("ending with code %u, save %s", code, saved ? "written" : "NOT written");
+    const std::string problem = flush_saves(true);
+    const bool saved = problem.empty();
+    if (!saved) send_error(PV_ERR_SAVE_WRITE, false, problem.c_str());
+    PV_LOG("ending with code %u, saves %s", code, saved ? "written" : "NOT written");
     // A host must not store a save that isn't there.
     end_process(!saved && code == PV_EXIT_OK ? PV_EXIT_ERROR : code);
 }
@@ -252,11 +311,13 @@ void handle(const Message& m) {
     case PV_MSG_SAVE_FLUSH: {
         PvSaveFlush request;
         if (!decode(m, request)) break;
-        const bool ok = flush_saves(false);
-        if (!ok) send_error(PV_ERR_SAVE_WRITE, false, "failed to write the save file");
+        const ULONGLONG begin = GetTickCount64();
+        const std::string problem = flush_saves(false);
+        const bool ok = problem.empty();
+        if (!ok) send_error(PV_ERR_SAVE_WRITE, false, problem.c_str());
         const PvSaveFlushAck ack = {request.request_id, uint32_t(ok ? PV_ERR_NONE : PV_ERR_SAVE_WRITE)};
         send(PV_MSG_SAVE_FLUSH_ACK, 0, &ack, sizeof(ack));
-        PV_LOG("save flush %u: %s", request.request_id, ok ? "ok" : "failed");
+        PV_LOG("save flush %u: %s after %llu ms", request.request_id, ok ? "ok" : "failed", GetTickCount64() - begin);
         break;
     }
     case PV_MSG_EXIT:
@@ -266,7 +327,11 @@ void handle(const Message& m) {
         PV_LOG("host error: %s", error_text(m).c_str());
         if (m.flags & PV_FLAG_FATAL) finish(PV_EXIT_ERROR);
         break;
-    case PV_MSG_DEBUG_RAM_READ:
+    case PV_MSG_DEBUG_RAM_READ: {
+        PvRamRead request;
+        if (decode(m, request)) send_memory(request);
+        break;
+    }
     case PV_MSG_DEBUG_RAM_WRITE:
     case PV_MSG_DEBUG_INPUT_SCRIPT:
     case PV_MSG_LINK_ATTACH:
@@ -581,6 +646,8 @@ void set_rumble(int port, bool on) {
 }
 
 float volume() { return state.volume; }
+
+void set_memory(const uint8_t* memory) { state.memory = memory; }
 
 void enable_picture() {
     RT64::SetOffscreenOutput({picture_width, picture_height, publish});

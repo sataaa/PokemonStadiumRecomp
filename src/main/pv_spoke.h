@@ -38,6 +38,9 @@ void set_rumble(int port, bool on);
 // 0 until the host has sent a volume, so that a muted game never makes a sound.
 float volume();
 
+// The console's memory, so that the host's tests can read it.
+void set_memory(const uint8_t* memory);
+
 // Output size of the picture, and the callback RT64 gives each one to.
 constexpr uint32_t picture_width = 960;
 constexpr uint32_t picture_height = 720;

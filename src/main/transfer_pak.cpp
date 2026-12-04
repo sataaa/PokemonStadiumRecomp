@@ -21,7 +21,12 @@
 #include "librecomp/gbcart.hpp"
 
 #include "app_paths.h"
-#ifndef PV_SPOKE
+#ifdef PV_SPOKE
+#include <cstdint>
+
+#include "pvproto.h"
+#include "pv_spoke.h"
+#else
 #include "gen1recomp_bridge.h"
 #include "save_backup.h"
 #endif
@@ -32,6 +37,54 @@ namespace {
 
     std::once_flag config_once;
 
+#ifdef PV_SPOKE
+    // The check Pokemon Red, Blue and Yellow make themselves when they load a save.
+    // Stadium stores a wrong checksum first and the right one at the end.
+    bool is_complete_save(const uint8_t* ram, size_t size) {
+        if (size != 0x8000) {
+            return false;
+        }
+        uint8_t sum = 0;
+        for (size_t i = 0x2598; i < 0x3523; i++) {
+            sum = static_cast<uint8_t>(sum + ram[i]);
+        }
+        return static_cast<uint8_t>(~sum) == ram[0x3523];
+    }
+
+    std::filesystem::path wide_variable(const std::wstring& name) {
+        const wchar_t* value = _wgetenv(name.c_str());
+        return value == nullptr ? std::filesystem::path{} : std::filesystem::path{value};
+    }
+
+    // Only what the host puts in the environment, and all of it or no game: a port
+    // that silently stays empty, or a blank save, would cost the player Pokemon.
+    void load_config() {
+        librecomp::gbcart::set_save_check(is_complete_save);
+        for (int port = 0; port < port_count; port++) {
+            const std::wstring prefix = L"PSR_TRANSFER_PAK_P" + std::to_wstring(port + 1);
+            const std::filesystem::path rom = wide_variable(prefix + L"_ROM");
+            const std::filesystem::path save = wide_variable(prefix + L"_SAVE");
+            if (rom.empty() && save.empty()) {
+                continue;
+            }
+            const std::string name = "Transfer Pak, port " + std::to_string(port + 1) + ": ";
+            if (rom.empty() || save.empty()) {
+                pv_spoke::fail(rom.empty() ? PV_ERR_ROM : PV_ERR_SAVE_READ,
+                               (name + (rom.empty() ? "a save without a ROM" : "a ROM without a save")).c_str());
+            }
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(rom, ec)) {
+                pv_spoke::fail(PV_ERR_ROM, (name + "the ROM is missing").c_str());
+            }
+            std::string error;
+            if (!librecomp::gbcart::set_cart(port, rom, save, true, &error)) {
+                // The ROM is checked first: what is wrong with a save names the save.
+                const bool save_problem = error.rfind("the save ", 0) == 0;
+                pv_spoke::fail(save_problem ? PV_ERR_SAVE_READ : PV_ERR_ROM, (name + error).c_str());
+            }
+        }
+    }
+#else
     std::string trim(std::string value) {
         while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
             value.erase(value.begin());
@@ -118,12 +171,7 @@ namespace {
         // launcher.cfg the GUI writes, regardless of the process's working dir.
         const std::filesystem::path config_path =
             pkmnstadium::exe_dir() / "launcher.cfg";
-#ifdef PV_SPOKE
-        // Only what the host puts in the environment.
-        const std::unordered_map<std::string, std::string> config;
-#else
         const auto config = read_config_file(config_path);
-#endif
 
         for (int port = 0; port < port_count; port++) {
             const std::filesystem::path rom =
@@ -139,7 +187,6 @@ namespace {
                 save = rom;
                 save.replace_extension(".sav");
             }
-#ifndef PV_SPOKE // the host keeps the backups
             if (gen1recomp::is_slot(save)) {
                 save = gen1recomp::prepare_cart(port, save);
                 if (save.empty()) {
@@ -148,12 +195,12 @@ namespace {
             } else {
                 backup_save(save, save.stem().string());
             }
-#endif
             // Hand off to the shared cart model; it loads the file, picks the
             // MBC, and logs "[gbcart] port N configured".
             librecomp::gbcart::set_cart(port, rom, save);
         }
     }
+#endif // PV_SPOKE
 
     void ensure_configured() {
         std::call_once(config_once, load_config);
