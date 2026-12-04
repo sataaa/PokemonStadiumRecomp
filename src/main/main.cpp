@@ -2346,7 +2346,6 @@ int main(int argc, char** argv) {
 
     recomp::Version project_version{0, 1, 0, ""};
 #ifdef PV_SPOKE
-    ultramodern::set_external_save_file(pkmnstadium::pv_spoke::save_path());
     pkmnstadium::pv_spoke::enable_picture();
 #else
     recomp::register_config_path(std::filesystem::current_path());

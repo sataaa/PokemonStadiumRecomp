@@ -337,7 +337,11 @@ bool open_log() {
     std::filesystem::create_directories(dir, ec);
     const std::filesystem::path file = dir / name;
     // A program without a console has no stdout to redirect until it is opened once.
-    if (!_wfreopen(file.c_str(), L"w", stdout) || !_wfreopen(L"NUL", L"w", stderr)) return false;
+    if (!_wfreopen(file.c_str(), L"w", stdout) || !_wfreopen(L"NUL", L"w", stderr)) {
+        _wfreopen(L"NUL", L"w", stdout);
+        _wfreopen(L"NUL", L"w", stderr);
+        return false;
+    }
     if (_dup2(_fileno(stdout), _fileno(stderr)) < 0) return false;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
@@ -511,7 +515,7 @@ void start(int argc, char** argv) {
     if (!pv_instance_id_valid(state.instance_id.c_str())) usage("--pv-instance is missing or invalid");
     if (state.rom.empty() || state.save.empty()) usage("--rom and --save are required");
 
-    open_log();
+    const bool logging = open_log();
     install_crash_handlers();
 
     PvPad idle = {};
@@ -522,17 +526,17 @@ void start(int argc, char** argv) {
     state.read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     state.write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     connect();
+    if (!logging) send_error(PV_ERR_INTERNAL, false, "the log file can't be written");
     open_frames();
 
     std::error_code ec;
     if (std::filesystem::exists(state.save, ec) && std::filesystem::file_size(state.save, ec) != save_bytes)
         fail(PV_ERR_SAVE_READ, "the save file is not 131072 bytes long");
 
+    ultramodern::set_external_save_file(state.save); // before the host can ask for it
     std::thread(reader_main).detach();
     std::thread(heartbeat_main).detach();
 }
-
-const std::filesystem::path& save_path() { return state.save; }
 
 std::vector<uint8_t> read_rom() {
     std::error_code ec;

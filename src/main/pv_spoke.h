@@ -23,8 +23,6 @@ struct Pad {
 // process if any of it fails.
 void start(int argc, char** argv);
 
-const std::filesystem::path& save_path();
-
 // The ROM the host named. Ends the process if it can't be read.
 std::vector<uint8_t> read_rom();
 
